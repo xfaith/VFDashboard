@@ -1,11 +1,43 @@
 import { useStore } from "@nanostores/react";
 import { vehicleStore } from "../stores/vehicleStore";
+import { mqttStore } from "../stores/mqttStore";
 
 export default function CarStatus() {
   const data = useStore(vehicleStore);
-  const { battery_level, charging_status } = data;
+  const mqtt = useStore(mqttStore);
+  const isWaiting = mqtt.status === "connected" || mqtt.status === "connecting";
+  const { battery_level, charging_status, isRefreshing } = data;
   // Normalize charging status (can be boolean or numeric 1=Charging)
   const isCharging = charging_status === 1 || charging_status === true;
+  const numericSoc = Number(battery_level);
+  const numericRange = Number(data.range);
+  const numericTargetSoc = Number(data.target_soc);
+
+  const fullRangeEstimateKm =
+    Number.isFinite(numericSoc) &&
+    numericSoc > 0 &&
+    Number.isFinite(numericRange) &&
+    numericRange >= 0
+      ? Math.round((numericRange * 100) / numericSoc)
+      : null;
+
+  const targetRangeEstimateKm =
+    isCharging &&
+    fullRangeEstimateKm !== null &&
+    Number.isFinite(numericTargetSoc) &&
+    numericTargetSoc > 0
+      ? Math.round((fullRangeEstimateKm * Math.min(numericTargetSoc, 100)) / 100)
+      : null;
+
+  const nominalCapacity = Number(data.battery_nominal_capacity_kwh);
+  const staticCapacity = Number(data.battery_capacity_kwh);
+  const batteryCapacityKwh = Number.isFinite(nominalCapacity) && nominalCapacity > 0
+    ? nominalCapacity
+    : Number.isFinite(staticCapacity) && staticCapacity > 0
+      ? staticCapacity
+      : null;
+  const hasNominalCapacity =
+    Number.isFinite(nominalCapacity) && nominalCapacity > 0;
 
   const formatTime = (mins) => {
     if (!mins) return "--";
@@ -17,9 +49,14 @@ export default function CarStatus() {
   return (
     <div className="h-full">
       {/* Battery Card (Energy) - Stacked Layout */}
-      <div className="relative rounded-3xl bg-white p-5 shadow-sm border border-gray-100 flex flex-col h-[420px] justify-center">
+      <div className="relative rounded-3xl bg-white p-4 md:p-3 shadow-sm border border-gray-100 flex flex-col flex-1 min-h-[420px] md:min-h-0 justify-center overflow-hidden">
+        {/* Shimmer Overlay when Refreshing */}
+        {isRefreshing && (
+          <div className="absolute inset-0 z-20 animate-shimmer opacity-30 pointer-events-none"></div>
+        )}
+
         {/* Header */}
-        <div className="w-full mb-4 px-1">
+        <div className="w-full mb-2 md:mb-1 px-1">
           <div className="flex justify-between items-center">
             <h3 className="text-lg font-bold text-gray-900 flex items-center gap-2">
               {/* Energy Icon - Lightning */}
@@ -40,16 +77,20 @@ export default function CarStatus() {
             </h3>
             <div className="flex items-center gap-2">
               {isCharging && (
-                <span className="text-green-500 animate-pulse text-lg">⚡</span>
+                <span className="text-green-500 animate-bounce-subtle text-lg">
+                  ⚡
+                </span>
               )}
             </div>
           </div>
         </div>
 
         {/* CONTENT WRAPPER - Centered Vertically */}
-        <div className="flex flex-col gap-4">
+        <div
+          className={`flex flex-col gap-2 md:gap-2 ${!isRefreshing ? "animate-blur-in" : "opacity-40 transition-opacity"}`}
+        >
           {/* TOP SECTION: Battery Info */}
-          <div className="flex flex-col items-center justify-center space-y-2 pb-2">
+          <div className="flex flex-col items-center justify-center space-y-1 pb-1">
             {/* Circular Progress + Range Grid */}
             <div className="flex items-center justify-center w-full gap-6">
               {/* Circular Chart Column */}
@@ -96,15 +137,14 @@ export default function CarStatus() {
                           SOC
                         </span>
                       </>
+                    ) : isWaiting ? (
+                      <div className="h-8 w-16 bg-gray-100 animate-shimmer rounded"></div>
                     ) : (
-                      <span className="text-3xl font-black text-gray-200 tracking-tighter leading-none">
-                        N/A
-                      </span>
+                      <span className="text-xl font-black text-gray-300">--%</span>
                     )}
                   </div>
                 </div>
 
-                {/* Battery Details - Shortened Labels */}
                 {/* Battery Details - Shortened Labels (Fixed Height to prevent jump) */}
                 <div className="flex flex-col items-center gap-1.5 w-full mt-1 min-h-[34px]">
                   {data.battery_serial || data.battery_manufacture_date ? (
@@ -130,12 +170,42 @@ export default function CarStatus() {
                         </div>
                       )}
                     </>
-                  ) : (
+                  ) : isRefreshing ? (
                     <div className="flex flex-col items-center justify-center h-full gap-1">
-                      <span className="text-[8px] text-gray-300 font-bold uppercase tracking-wider">
-                        SERIAL: N/A
-                      </span>
+                      <div className="h-3 w-20 bg-gray-100 animate-shimmer rounded"></div>
                     </div>
+                  ) : (
+                    <>
+                      {data.yearOfProduct ? (
+                        <div className="flex flex-col items-center leading-none">
+                          <span className="text-[8px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">
+                            Model Year
+                          </span>
+                          <span className="text-[9px] text-gray-600 font-bold font-mono tracking-wide">
+                            {data.yearOfProduct}
+                          </span>
+                        </div>
+                      ) : null}
+                      {data.battery_type && data.battery_type !== "--" ? (
+                        <div className="flex flex-col items-center leading-none">
+                          <span className="text-[8px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">
+                            Pack Type
+                          </span>
+                          <span className="text-[9px] text-gray-600 font-bold font-mono tracking-wide">
+                            {data.battery_type}
+                          </span>
+                        </div>
+                      ) : data.vehicleVariant && data.vehicleVariant !== "--" ? (
+                        <div className="flex flex-col items-center leading-none">
+                          <span className="text-[8px] text-gray-400 font-bold uppercase tracking-wider mb-0.5">
+                            Variant
+                          </span>
+                          <span className="text-[9px] text-gray-600 font-bold font-mono tracking-wide">
+                            {data.vehicleVariant}
+                          </span>
+                        </div>
+                      ) : null}
+                    </>
                   )}
                 </div>
               </div>
@@ -145,18 +215,38 @@ export default function CarStatus() {
                 {/* Range */}
                 <div className="bg-blue-50 px-2 py-3 rounded-2xl flex flex-col items-center justify-center text-center border border-blue-100 shadow-sm hover:scale-105 transition-transform">
                   <p className="text-blue-400 text-[8px] font-bold uppercase tracking-wider mb-0.5">
-                    Est. Range
+                    {isCharging ? "Now Range" : "Est. Range"}
                   </p>
-                  <p
-                    className={`text-xl font-black leading-none ${data.range !== null ? "text-blue-600" : "text-gray-300"}`}
-                  >
-                    {data.range !== null ? data.range : "N/A"}{" "}
-                    <span
-                      className={`text-[10px] font-bold ${data.range !== null ? "text-blue-400" : "text-gray-300"}`}
-                    >
-                      {data.range !== null ? "km" : ""}
-                    </span>
-                  </p>
+                  {data.range !== null ? (
+                    <>
+                      <p className="text-xl font-black leading-none text-blue-600">
+                        {data.range}{" "}
+                        <span className="text-[10px] font-bold text-blue-400">
+                          km
+                        </span>
+                      </p>
+                      {targetRangeEstimateKm !== null && Math.round(numericTargetSoc) < 100 && (
+                        <p className="mt-1 text-[9px] font-bold leading-none text-blue-500">
+                          @{Math.round(numericTargetSoc)}%: {targetRangeEstimateKm} km
+                        </p>
+                      )}
+                      {fullRangeEstimateKm !== null && numericSoc < 100 && (
+                        <p className="mt-0.5 text-[8px] font-semibold leading-none text-blue-500">
+                          @100%: {fullRangeEstimateKm} km
+                        </p>
+                      )}
+                      {batteryCapacityKwh !== null && (
+                        <p className="mt-0.5 text-[8px] font-semibold leading-none text-blue-400">
+                          Pack: {batteryCapacityKwh.toFixed(1)} kWh
+                          {hasNominalCapacity ? " (nom.)" : ""}
+                        </p>
+                      )}
+                    </>
+                  ) : isWaiting ? (
+                    <div className="h-5 w-12 bg-blue-100 animate-shimmer rounded"></div>
+                  ) : (
+                    <p className="text-xl font-black leading-none text-blue-300">-- <span className="text-[10px] font-bold">km</span></p>
+                  )}
                 </div>
 
                 {/* Health */}
@@ -164,32 +254,50 @@ export default function CarStatus() {
                   <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mb-0.5">
                     Health
                   </p>
-                  <p
-                    className={`text-base font-black leading-none ${data.soh_percentage !== null ? "text-emerald-600" : "text-gray-300"}`}
-                  >
-                    {data.soh_percentage !== null
-                      ? `${data.soh_percentage}%`
-                      : "N/A"}
-                  </p>
+                  {data.soh_percentage !== null ? (
+                    <p className="text-base font-black leading-none text-emerald-600">
+                      {data.soh_percentage}%
+                    </p>
+                  ) : isWaiting ? (
+                    <div className="h-4 w-10 bg-gray-100 animate-shimmer rounded"></div>
+                  ) : (
+                    <p className="text-base font-black leading-none text-gray-300">--%</p>
+                  )}
                 </div>
 
-                {/* 12V Battery */}
-                <div
-                  className={`px-2 py-2.5 rounded-2xl flex flex-col items-center justify-center text-center border ${typeof data.battery_health_12v === "number" && data.battery_health_12v < 50 ? "bg-red-50 border-red-100" : "bg-gray-50 border-gray-100"}`}
-                >
-                  <p
-                    className={`text-[8px] font-bold uppercase tracking-wider mb-0.5 ${typeof data.battery_health_12v === "number" && data.battery_health_12v < 50 ? "text-red-500" : "text-gray-400"}`}
+                {/* 12V Battery — fallback to Odometer when 12V unavailable */}
+                {typeof data.battery_health_12v === "number" ? (
+                  <div
+                    className={`px-2 py-2.5 rounded-2xl flex flex-col items-center justify-center text-center border ${data.battery_health_12v < 50 ? "bg-red-50 border-red-100" : "bg-gray-50 border-gray-100"}`}
                   >
-                    12V Batt
-                  </p>
-                  <p
-                    className={`text-base font-black leading-none ${typeof data.battery_health_12v === "number" && data.battery_health_12v < 50 ? "text-red-600" : typeof data.battery_health_12v === "number" ? "text-emerald-600" : "text-gray-300"}`}
-                  >
-                    {typeof data.battery_health_12v === "number"
-                      ? `${data.battery_health_12v}%`
-                      : "N/A"}
-                  </p>
-                </div>
+                    <p className={`text-[8px] font-bold uppercase tracking-wider mb-0.5 ${data.battery_health_12v < 50 ? "text-red-500" : "text-gray-400"}`}>
+                      12V Batt
+                    </p>
+                    <p className={`text-base font-black leading-none ${data.battery_health_12v < 50 ? "text-red-600" : "text-emerald-600"}`}>
+                      {data.battery_health_12v}%
+                    </p>
+                  </div>
+                ) : isRefreshing ? (
+                  <div className="px-2 py-2.5 rounded-2xl flex flex-col items-center justify-center text-center border bg-gray-50 border-gray-100">
+                    <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mb-0.5">12V Batt</p>
+                    <div className="h-4 w-10 bg-gray-100 animate-shimmer rounded"></div>
+                  </div>
+                ) : data.odometer !== null ? (
+                  <div className="px-2 py-2.5 rounded-2xl flex flex-col items-center justify-center text-center border bg-gray-50 border-gray-100">
+                    <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mb-0.5">
+                      Odometer
+                    </p>
+                    <p className="text-base font-black leading-none text-gray-700">
+                      {Number(data.odometer).toLocaleString()}
+                      <span className="text-[8px] font-bold text-gray-400 ml-0.5">km</span>
+                    </p>
+                  </div>
+                ) : (
+                  <div className="px-2 py-2.5 rounded-2xl flex flex-col items-center justify-center text-center border bg-gray-50 border-gray-100">
+                    <p className="text-gray-400 text-[8px] font-bold uppercase tracking-wider mb-0.5">12V Batt</p>
+                    <p className="text-base font-black leading-none text-gray-300">--%</p>
+                  </div>
+                )}
               </div>
             </div>
           </div>
@@ -202,7 +310,7 @@ export default function CarStatus() {
             className={`grid grid-cols-3 gap-2 p-1 rounded-2xl transition-colors duration-300 ${isCharging ? "bg-blue-50/50" : "bg-transparent"}`}
           >
             {/* Status */}
-            <div className="p-2 rounded-xl text-center bg-gray-50 border border-gray-100 flex flex-col justify-center min-h-[50px]">
+            <div className="p-2 rounded-xl text-center bg-gray-50 border border-gray-100 flex flex-col justify-center min-h-[60px]">
               <p className="text-[8px] font-bold text-gray-400 uppercase tracking-wider mb-1">
                 Status
               </p>
@@ -244,7 +352,7 @@ export default function CarStatus() {
 
             {/* Target */}
             <div
-              className={`p-2 rounded-xl text-center border flex flex-col justify-center min-h-[50px] ${isCharging ? "bg-white border-blue-100 shadow-sm" : "bg-gray-50 border-gray-100"}`}
+              className={`p-2 rounded-xl text-center border flex flex-col justify-center min-h-[60px] ${isCharging ? "bg-white border-blue-100 shadow-sm" : "bg-gray-50 border-gray-100"}`}
             >
               <p className="text-[8px] font-bold text-gray-400 uppercase tracking-wider mb-1">
                 Target
@@ -260,7 +368,7 @@ export default function CarStatus() {
 
             {/* Time Left */}
             <div
-              className={`p-2 rounded-xl text-center border flex flex-col justify-center min-h-[50px] ${isCharging ? "bg-white border-blue-100 shadow-sm" : "bg-gray-50 border-gray-100"}`}
+              className={`p-2 rounded-xl text-center border flex flex-col justify-center min-h-[60px] ${isCharging ? "bg-white border-blue-100 shadow-sm" : "bg-gray-50 border-gray-100"}`}
             >
               <p className="text-[8px] font-bold text-gray-400 uppercase tracking-wider mb-1 whitespace-nowrap">
                 Time Left

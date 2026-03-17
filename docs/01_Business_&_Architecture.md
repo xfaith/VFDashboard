@@ -1,8 +1,8 @@
 # VinFast Dashboard - Business & Architecture Specification
 
-**Version:** 2.0  
-**Status:** DRAFT  
-**Date:** Jan 2026
+**Version:** 3.0
+**Status:** UPDATED
+**Date:** Feb 2026
 
 ---
 
@@ -30,20 +30,29 @@ This project aims to build a modern, high-performance web dashboard for VinFast 
 
 - **Role**: Unified Application Shell & API Proxy.
 - **Strategy**: "Islands Architecture" (Static shell + Interactive React Islands) + Server-Side Rendering (SSR).
-- **Key Libs**: TailwindCSS (Utility Styling), Nano Stores (State Management), Leaflet (Maps).
+- **Key Libs**: TailwindCSS (Utility Styling), Nano Stores (State Management).
 
 #### API Layer: Serverless Proxy (Astro API Routes)
 
 - **Role**: Reverse Proxy for VinFast API & Auth.
-- **Infrastructure**: Runs on **Cloudflare Workers** (Edge) or Vercel Serverless.
+- **Infrastructure**: Primary on **Cloudflare Pages** (Edge), with 6 backup proxies (4x Vercel Serverless + 2x CF Workers) for 429 failover.
 - **Responsibilities**:
   - **CORS Resolution**: Proxies requests from the browser to VinFast APIs to bypass CORS restrictions.
-  - **IP Distribution**: Leverages Edge Network IP pools (Cloudflare/AWS) to prevent single-IP rate limiting from VinFast.
-  - **Security**: Hides Auth0 Client interaction details (optional) and sanitized headers.
+  - **429 Failover**: On rate-limit, shuffles through backup proxies (different egress IPs) until success. See [Proxy Failover docs](./api/PROXY_FAILOVER.md).
+  - **Security**: Hides Auth0 Client interaction details, X-HASH signing secrets, and sanitized headers.
 
 #### External Integrations (Client-side)
 
 - **Open-Meteo**: Weather retrieval based on GPS coordinates.
+
+#### Hybrid Shell Strategy
+
+To prevent SSR runtime errors on certain edge runtime versions, the root routes are **Prerendered (Static Shell)**:
+
+1. **Static HTML**: The layout shell is served as a static asset.
+2. **Client Component**: `DashboardApp.jsx` handles the dynamic "Inside" logic only after mounting in the browser.
+3. **Smooth Transition**: Prevents `[object Object]` rendering and flickering during auth redirects.
+
 - **Nominatim (OSM)**: Reverse geocoding (Lat/Long -> City/Country).
 
 ### 2.2 System Diagram
@@ -53,22 +62,37 @@ graph TD
     User[User Browser]
 
     subgraph "Edge Network (Cloudflare Pages)"
-        Astro[Astro Server (SSR)]
+        Astro[Astro Server SSR]
         Proxy[Serverless Proxy /api/*]
+    end
+
+    subgraph "Backup Proxies (429 Failover)"
+        Vercel[Vercel Proxies x4 SG/TK]
+        CFWorker[CF Workers x2]
     end
 
     subgraph "External Cloud Services"
         VF_Auth[VinFast Auth0]
         VF_API[VinFast Connected Car API]
+        AWS_IoT[AWS IoT Core MQTT Broker]
+        AWS_Cognito[AWS Cognito Identity]
         OpenMeteo[Open-Meteo API]
         Nominatim[Nominatim OSM]
     end
 
     User -- "HTTPS / HTML" --> Astro
     User -- "API Requests /api/*" --> Proxy
+    User -- "WSS (MQTT real-time)" --> AWS_IoT
 
-    Proxy -- "Forward Request" --> VF_Auth
-    Proxy -- "Forward Request" --> VF_API
+    Proxy -- "Direct" --> VF_Auth
+    Proxy -- "Direct" --> VF_API
+    Proxy -. "429 failover (random)" .-> Vercel
+    Proxy -. "429 failover (random)" .-> CFWorker
+    Vercel -- "Forward" --> VF_Auth
+    Vercel -- "Forward" --> VF_API
+    CFWorker -- "Forward" --> VF_Auth
+    CFWorker -- "Forward" --> VF_API
+    Proxy -- "Get Temp AWS Credentials" --> AWS_Cognito
 
     User -- "Direct Fetch" --> OpenMeteo
     User -- "Direct Fetch" --> Nominatim
@@ -81,11 +105,11 @@ graph TD
 ### 3.1 Performance
 
 - **NFR-PERF-01**: **Time to Interactive (TTI)** must be < 1.0 second on 4G networks.
-- **NFR-PERF-02**: Dashboard data freshness must be within 60 seconds.
+- **NFR-PERF-02**: Dashboard data freshness: **real-time via MQTT** (sub-second). First data ~500ms after connect.
 
 ### 3.2 Security
 
-- **NFR-SEC-01**: Tokens must be stored securely in the Client (e.g., LocalStorage) and transmitted only via HTTPS.
+- **NFR-SEC-01**: Tokens stored as HttpOnly cookies (server-side). All communication via HTTPS/WSS.
 - **NFR-SEC-02**: All client-server communication must use HTTPS/WSS.
 
 ### 3.3 Reliability
@@ -95,9 +119,10 @@ graph TD
 
 ---
 
-## 4. Development Roadmap
+### 2.3 Deployment Model
 
-1.  **Phase 1**: Initialize Project & UI Components.
-2.  **Phase 2**: Port API logic to Frontend Services.
-3.  **Phase 3**: Implement Serverless Proxy to solve CORS & Rate Limiting.
-4.  **Phase 4**: Deployment to Cloudflare Pages.
+The system is optimized for **Manual CLI Deployment** to Cloudflare Pages.
+
+- **Tools**: Wrangler CLI, Vite/Astro Build.
+- **Method**: Direct Upload of the `dist` folder.
+- **Reliability**: Uses a "Nuke Build" strategy (Clearing `dist` and `.wrangler`) to ensure fresh deployments.

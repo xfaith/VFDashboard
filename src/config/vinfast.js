@@ -29,16 +29,23 @@ export const REGIONS = {
 export const API_HEADERS = {
   "Content-Type": "application/json",
   Accept: "application/json",
-  "x-service-name": "CAPP",
-  "x-app-version": "1.10.3",
-  "x-device-platform": "VFDashBoard",
-  "x-device-family": "Community",
-  "x-device-os-version": "1.0",
-  "x-device-locale": "en-US",
-  "x-timezone": "Asia/Ho_Chi_Minh",
-  "x-device-identifier": "vfdashboard-community-edition",
+  "X-SERVICE-NAME": "CAPP",
+  "X-APP-VERSION": "2.17.5",
+  "X-Device-Platform": "android",
+  "X-Device-Family": "SM-F946B",
+  "X-Device-OS-Version": "android 14",
+  "X-Device-Locale": "vi-VN",
+  "X-Timezone": "Asia/Ho_Chi_Minh",
+  "X-Device-Identifier": "vfdashboard-community-edition",
+  "X-IMEI": "",
+  "User-Agent": "android - vfdashboard-community-edition - 2.17.5",
 };
 
+/**
+ * Core telemetry aliases — registered once on MQTT connect to trigger
+ * T-Box data push for dashboard essentials (battery, doors, speed, location).
+ * Single API call (~40 aliases). Heavy tiered registration removed.
+ */
 export const CORE_TELEMETRY_ALIASES = [
   "VEHICLE_STATUS_HV_BATTERY_SOC",
   "VEHICLE_STATUS_LV_BATTERY_SOC",
@@ -66,44 +73,69 @@ export const CORE_TELEMETRY_ALIASES = [
   "REMOTE_CONTROL_BONNET_CONTROL_STATUS",
   "REMOTE_CONTROL_WINDOW_STATUS",
   "REMOTE_CONTROL_CHARGE_PORT_STATUS",
-  "REMOTE_CONTROL_CHARGE_PORT_STATUS",
-  // Corrected Mappings from Legacy
   "VEHICLE_STATUS_FRONT_LEFT_TIRE_TEMPERATURE",
   "VEHICLE_STATUS_FRONT_RIGHT_TIRE_TEMPERATURE",
   "VEHICLE_STATUS_REAR_LEFT_TIRE_TEMPERATURE",
   "VEHICLE_STATUS_REAR_RIGHT_TIRE_TEMPERATURE",
   "PET_MODE_CONTROL_STATUS",
   "CAMP_MODE_CONTROL_STATUS",
-
   "VEHICLE_STATUS_LOCK_STATUS",
   "CLIMATE_INFORMATION_PASSENGER_TEMPERATURE",
-  "CLIMATE_INFORMATION_DRIVER_AIR_BLOW_LEVEL", // Was CLIMATE_INFORMATION_FAN_SPEED
+  "CLIMATE_INFORMATION_DRIVER_AIR_BLOW_LEVEL",
   "LOCATION_LATITUDE",
   "LOCATION_LONGITUDE",
   "VEHICLE_BEARING_DEGREE",
-  "BMS_STATUS_STATE_OF_HEALTH", // FR-C-05
+  "BMS_STATUS_STATE_OF_HEALTH",
+  "BMS_STATUS_NOMINAL_CAPACITY_OF_THE_BATTERY_PACK",
   "BMS_STATUS_BATTERY_TYPE",
   "BMS_STATUS_BATTERY_SERIAL_NUMBER",
   "BMS_STATUS_BATTERY_DECODED_MANUFACTURE_DATE",
-
-  // System Health / Vehicle Status
+  "VINFAST_VEHICLE_IDENTIFIER_VEHICLE_MANUFACTURER",
   "FIRMWARE_UPDATE_CURRENT_PKG_VERSION",
   "VERSION_INFO_TBOX_SOFTWARE_VERSION",
   "BMS_STATUS_THERMAL_RUNAWAY_WARNING",
   "CCARSERVICE_OBJECT_BOOKING_SERVICE_STATUS",
 ];
 
-export const FALLBACK_TELEMETRY_RESOURCES = [
-  "/34196/0/0",
-  "/34196/0/1",
-  "/34197/0/0",
-  "/34197/0/1",
-  "/34197/0/2",
-  "/34193/0/0",
-  "/34200/0/0",
-  "/34200/0/1",
-  "/34201/0/0",
-  "/34202/0/0",
-];
+// MQTT Configuration (from APK local-configuration.json)
+export const MQTT_CONFIG = {
+  vn: {
+    endpoint: "prod.iot.connected-car.vinfast.vn",
+    region: "ap-southeast-1",
+    cognitoPoolId: "ap-southeast-1:c6537cdf-92dd-4b1f-99a8-9826f153142a",
+    cognitoLoginProvider: "vin3s.au.auth0.com",
+    heartbeatInterval: 120000, // 2 minutes
+    keepAlive: 300, // seconds
+  },
+};
+
+// DEEP_SCAN_CONFIG removed — list_resource registration no longer used.
+// MQTT delivers telemetry data without explicit resource registration.
+
+/**
+ * Backup proxy endpoints for IP rotation / failover.
+ * When the primary Cloudflare proxy gets 429 from VinFast,
+ * the client falls back to these alternative proxies (different egress IPs).
+ *
+ * Each entry: { baseUrl, pathPrefix }
+ * - baseUrl: The proxy host URL
+ * - pathPrefix: Path prefix for the proxy endpoint
+ *
+ * To deploy a Vercel backup proxy, see /vercel-proxy/README.md
+ * Set VITE_BACKUP_PROXY_URL env var to enable.
+ */
+export const BACKUP_PROXIES = (() => {
+  const proxies = [];
+  // Support VITE_BACKUP_PROXY_URL env var (set at build time or in .env)
+  const vercelUrl =
+    typeof import.meta !== "undefined" && import.meta.env?.VITE_BACKUP_PROXY_URL;
+  if (vercelUrl) {
+    proxies.push({
+      baseUrl: vercelUrl.replace(/\/$/, ""),
+      pathPrefix: "/api/vf-proxy",
+    });
+  }
+  return proxies;
+})();
 
 export const STATIC_ALIAS_MAP_EXPORT = staticAliasMap;

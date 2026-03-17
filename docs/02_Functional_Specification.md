@@ -1,8 +1,8 @@
 # VinFast Dashboard - Functional Specification
 
-**Version:** 1.1  
-**Status:** UPDATED  
-**Date:** Jan 2026
+**Version:** 2.0
+**Status:** UPDATED
+**Date:** Feb 2026
 
 ---
 
@@ -13,7 +13,7 @@
 The design adopts a **Neumorphism / Soft UI** aesthetic with a modular "Bento Grid" layout. It emphasizes clarity, organization, and a premium feel appropriate for high-tech EV monitoring.
 
 **Reference Visual Style**:
-_(Refer to `assets/dashboard_preview.png` for visual style orientation)_
+_(Refer to `assets/dashboard_preview.webp` for visual style orientation)_
 
 ### 1.2 Core Layout Structure
 
@@ -43,9 +43,11 @@ _(Refer to `assets/dashboard_preview.png` for visual style orientation)_
 
 - **FR-B-01**: Show custom vehicle nickname or Model Name.
 - **FR-B-02 (Tires)**: Display 4 callout cards for Tire Pressure (Bar/PSI) and Temperature (C).
-- **FR-B-03 (Doors)**: Visual warning indicators if Doors, Trunk, or Hood are open.
+- **FR-B-03 (Doors & Windows)**:
+  - Visual warning indicators if Doors, Trunk, or Hood are open.
+  - **New**: Status indicator for Windows (Open/Closed/Vented).
 - **FR-B-04 (Odometer)**: Display current total distance (km).
-- **FR-B-05 (Warranty)**: Display Warranty Expiration Date and Mileage Limit.
+- **FR-B-05 (Warranty)**: Display Warranty Expiration Date and Mileage Limit (Implemented).
 - **FR-B-06 (Gear)**: Visual Gear Selector (P, R, N, D, S) indicating current position.
 - **FR-B-07 (Multi-Vehicle)**: Left/Right arrows and pagination dots to switch between vehicles if multiple are linked to the account.
 
@@ -69,7 +71,7 @@ _(Refer to `assets/dashboard_preview.png` for visual style orientation)_
 
 - **FR-D-01 (Weather)**: List Outside and Inside Temperatures.
 - **FR-D-02 (Climate)**: Display Fan Speed status.
-- **FR-D-03 (Modes)**: Status indicators for **Pet Mode** and **Camp Mode**.
+- **FR-D-03 (Modes)**: Status indicators for **Pet Mode** and **Camp Mode** (Implemented).
 - **FR-D-04 (Location)**: Live Google Maps embed showing current vehicle position (Latitude/Longitude) with custom marker.
 - **FR-D-05**: Display Reverse-Geocoded Address (City, Country).
 
@@ -79,11 +81,13 @@ _(Refer to `assets/dashboard_preview.png` for visual style orientation)_
 
 - **FR-E-01**: Status List for key subsystems:
   - **Tires**: "All OK" vs "Low Pressure".
-  - **Doors**: "All Closed" vs "Driver Open".
+  - **Doors**: "All Closed" vs "Driver Open" (Specific detail).
+  - **Windows**: "All Closed" vs "Window Open" (New).
   - **Safety**: "System Normal" vs "Thermal Warning".
   - **Service**: "No Alerts" vs "Service Due".
 - **FR-E-02**: Firmware Version display.
 - **FR-E-03**: T-Box Version display.
+- **FR-E-04 (New)**: Handbrake Status (Engaged/Disengaged).
 
 ### Module F: Multi-Vehicle Management
 
@@ -109,10 +113,11 @@ _(Refer to `assets/dashboard_preview.png` for visual style orientation)_
 
 ### 4.1 API Mapping (BFF)
 
-- **Login**: `POST /api/login` (Auth0 integration).
-- **Get Vehicles**: `GET /api/vehicles` (Returns list of vehicles).
-- **Get Telemetry**: `GET /api/telemetry/{vin}` (Polled every hour or on demand).
-- **Get User**: `GET /api/user` (Profile info).
+- **Login**: `POST /api/login` (Auth0 integration, HttpOnly cookies).
+- **Get Vehicles**: `GET /api/proxy/ccarusermgnt/api/v1/user-vehicle`.
+- **Register Core Aliases**: `POST /api/proxy/.../list_resource` (triggers T-Box data push).
+- **Telemetry**: Real-time via MQTT over WebSocket (no REST polling).
+- **Get User**: `GET /api/user` (Auth0 userinfo).
 
 ### 4.2 State Management
 

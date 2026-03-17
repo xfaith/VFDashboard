@@ -1,6 +1,25 @@
 import React from "react";
 import { useStore } from "@nanostores/react";
-import { vehicleStore, fetchTelemetry } from "../stores/vehicleStore";
+import {
+  vehicleStore,
+  switchVehicle,
+  refreshVehicle,
+} from "../stores/vehicleStore";
+import { api } from "../services/api";
+import { mqttStore } from "../stores/mqttStore";
+import AboutModal from "./AboutModal";
+
+// Generate a local SVG avatar to avoid third-party avatar requests.
+function localAvatar(name) {
+  const initials = (name || "VF")
+    .split(" ")
+    .map((word) => word[0])
+    .join("")
+    .toUpperCase()
+    .slice(0, 2);
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" rx="20" fill="%230D8ABC"/><text x="50%" y="54%" dominant-baseline="middle" text-anchor="middle" fill="white" font-family="sans-serif" font-size="16" font-weight="bold">${initials}</text></svg>`;
+  return `data:image/svg+xml,${svg}`;
+}
 
 // Weather Icon (Dynamic WMO Codes)
 const WeatherIcon = ({ temp, code }) => {
@@ -128,25 +147,34 @@ const WeatherIcon = ({ temp, code }) => {
   );
 };
 
-export default function VehicleHeader() {
+export default function VehicleHeader({ onOpenCharging, onOpenTelemetry }) {
   const vehicle = useStore(vehicleStore);
+  const mqtt = useStore(mqttStore);
+  const [menuOpen, setMenuOpen] = React.useState(false);
+  const [toolsOpen, setToolsOpen] = React.useState(false);
+  const [showAbout, setShowAbout] = React.useState(false);
 
   const handleRefresh = () => {
-    fetchTelemetry(vehicle.vin);
+    refreshVehicle(vehicle.vin);
   };
 
   const handleLogout = async () => {
     try {
-      await fetch(
-        `${import.meta.env.PUBLIC_API_URL || "http://localhost:3000"}/api/logout`,
-        {
-          method: "POST",
-          credentials: "include",
-        },
-      );
+      // Best effort server logout
+      await fetch(`${import.meta.env.PUBLIC_API_URL || ""}/api/logout`, {
+        method: "POST",
+        credentials: "include",
+      });
     } catch (e) {
       console.error("Logout failed", e);
     }
+
+    // Critical: Clear local session before redirecting
+    // This prevents Login page from auto-redirecting back to Dashboard
+    if (api && typeof api.clearSession === "function") {
+      api.clearSession();
+    }
+
     window.location.href = "/login";
   };
 
@@ -167,102 +195,128 @@ export default function VehicleHeader() {
   }, [vehicle.lastUpdated]);
 
   return (
-    <div className="flex items-center justify-between py-2 mb-2">
+    <div className="relative z-50 flex items-center justify-between py-2 mb-2 gap-2 md:gap-4 pr-1">
       {/* Left: Branding & Model */}
-      <div className="flex items-center gap-4">
-        <div className="h-12 w-12 rounded-full overflow-hidden shadow-md border border-gray-100/50">
+      <div className="flex items-center gap-2 md:gap-3 min-w-0 flex-1">
+        <div className="h-10 w-10 md:h-12 md:w-12 rounded-full overflow-hidden shadow-md border border-gray-100/50 shrink-0">
           <img
             src="/logo.png"
             alt="VF9 Club"
             className="w-full h-full object-cover"
           />
         </div>
-        <div>
-          <h1 className="text-2xl font-bold text-gray-900 tracking-tight leading-none flex items-center gap-2">
-            VinFast{" "}
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-col min-w-0">
             {!vehicle.vin ? (
-              <div className="h-6 w-24 bg-gray-200 animate-pulse rounded"></div>
+              <div className="h-6 w-48 bg-gray-100 animate-shimmer rounded"></div>
             ) : (
-              vehicle.marketingName ||
-              vehicle.model || (
-                <span className="animate-pulse bg-gray-200 text-transparent rounded px-2">
-                  VF9
-                </span>
-              )
+              <h1 className="text-base md:text-2xl font-extrabold text-gray-900 tracking-tight leading-none truncate animate-blur-in">
+                {vehicle.manufacturer} {vehicle.marketingName}
+              </h1>
             )}
-          </h1>
-          {!vehicle.vin ? (
-            /* Skeleton Loader for Subtitle */
-            <div className="flex items-center gap-2 w-full mt-1">
-              <div className="h-3 w-32 bg-gray-200 animate-pulse rounded"></div>
-              <div className="h-3 w-16 bg-gray-200 animate-pulse rounded"></div>
-            </div>
-          ) : (
-            <div className="flex flex-col md:flex-row md:items-center gap-1 md:gap-2 mt-1 md:mt-0">
-              {/* VIN Badge */}
-              <span
-                className="text-xs text-gray-500 font-medium bg-gray-100 px-2 py-0.5 rounded text-transform uppercase self-start md:self-auto"
-                title={vehicle.vin}
-              >
-                {vehicle.vin}
-              </span>
 
-              {/* Desktop Separator */}
-              <span className="hidden md:block h-1 w-1 rounded-full bg-gray-300"></span>
-
-              {/* Other Info Group */}
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-xs text-gray-500 font-medium">
-                  {vehicle.marketingName}
-                </span>
-                <span className="h-1 w-1 rounded-full bg-gray-300"></span>
-
-                <span className="text-xs text-gray-500 font-medium">
-                  {vehicle.vehicleVariant}
-                </span>
-                <span className="h-1 w-1 rounded-full bg-gray-300"></span>
-
-                <span className="text-xs text-gray-500 font-medium">
-                  {vehicle.yearOfProduct}
-                </span>
-
-                {vehicle.battery_type && vehicle.battery_type !== "--" && (
-                  <>
-                    <span className="h-1 w-1 rounded-full bg-gray-300"></span>
-                    <span className="text-xs text-gray-500 font-medium">
-                      {vehicle.battery_type}
-                    </span>
-                  </>
-                )}
-                <span className="h-1 w-1 rounded-full bg-gray-300"></span>
-
-                <span className="text-xs text-gray-500 font-medium">
-                  {vehicle.color}
+            {!vehicle.vin ? (
+              <div className="h-3 w-32 bg-gray-100 animate-shimmer rounded mt-2"></div>
+            ) : (
+              <div className="mt-1.5 flex items-center animate-blur-in">
+                <span
+                  className="text-[9px] md:text-xs text-gray-500 font-bold bg-gray-100 px-2 py-0.5 rounded text-transform uppercase shrink-0"
+                  title={vehicle.vin}
+                >
+                  {vehicle.vin || "..."}
                 </span>
               </div>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       </div>
 
       {/* Right: Actions & Context */}
-      <div className="flex items-center gap-3">
-        <WeatherIcon
-          temp={vehicle.external_temp ?? vehicle.outside_temp}
-          code={vehicle.weather_code}
-        />
+      <div className="flex items-center gap-1.5 md:gap-3 shrink-0">
+        <div className="hidden md:flex animate-blur-in">
+          <WeatherIcon
+            temp={vehicle.weather_outside_temp}
+            code={vehicle.weather_code}
+          />
+        </div>
 
         {/* Last Updated & Refresh Group */}
-        <div className="flex items-center gap-2 bg-gray-50 px-2 py-1 rounded-full border border-gray-200 shadow-sm ml-1">
-          {/* Refresh Button (Left) */}
+        <button
+          onClick={handleRefresh}
+          disabled={vehicle.isRefreshing}
+          title="Refresh Data"
+          className="flex items-center gap-2 bg-white px-2 pr-3 h-9 rounded-full border border-gray-200 shadow-sm ml-1 hover:border-indigo-200 hover:text-indigo-600 transition-all-custom tap-active text-gray-500 cursor-pointer"
+        >
+          {/* Refresh Icon */}
+          <div className="p-1.5 rounded-full">
+            <svg
+              className={`w-4 h-4 ${vehicle.isRefreshing ? "animate-spin text-indigo-600" : ""}`}
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2.5"
+                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
+              ></path>
+            </svg>
+          </div>
+
+          {/* Time Display (Right) */}
+          <div className="hidden md:flex flex-col items-start leading-none">
+            <span className="text-[8px] opacity-70 uppercase font-bold tracking-wider mb-0.5">
+              Updated
+            </span>
+            <span className="text-xs font-mono font-bold tabular-nums leading-none">
+              {lastUpdatedTime}
+            </span>
+          </div>
+
+          {/* MQTT Status */}
+          <div className="hidden md:flex flex-col items-start leading-none pl-2 pr-1 border-l border-gray-200">
+            {mqtt.status === "connected" ? (
+              <>
+                <span className="text-[8px] text-green-600 uppercase font-bold tracking-wider mb-0.5">
+                  Live
+                </span>
+                <span className="text-xs font-mono font-bold text-green-600 tabular-nums leading-none flex items-center gap-1">
+                  <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse"></span>
+                  MQTT
+                </span>
+              </>
+            ) : mqtt.status === "connecting" ? (
+              <>
+                <span className="text-[8px] text-amber-500 uppercase font-bold tracking-wider mb-0.5">
+                  Connecting
+                </span>
+                <span className="text-xs font-mono font-bold text-amber-500 tabular-nums leading-none">
+                  MQTT...
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-[8px] text-red-400 uppercase font-bold tracking-wider mb-0.5">
+                  Offline
+                </span>
+                <span className="text-xs font-mono font-bold text-red-400 tabular-nums leading-none">
+                  Disconnected
+                </span>
+              </>
+            )}
+          </div>
+        </button>
+
+        {/* Tools Dropdown (Charging History) */}
+        <div className="relative hidden md:block">
           <button
-            onClick={handleRefresh}
-            disabled={vehicle.isRefreshing}
-            title="Refresh Data"
-            className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-white rounded-full transition-all active:scale-95"
+            onClick={() => setToolsOpen(!toolsOpen)}
+            title="Tools"
+            className="flex items-center gap-2 px-3 h-9 bg-white text-gray-600 hover:text-indigo-600 hover:border-indigo-200 border border-gray-200 rounded-full transition-all-custom shadow-sm tap-active cursor-pointer"
           >
             <svg
-              className={`w-4 h-4 ${vehicle.isRefreshing ? "animate-spin" : ""}`}
+              className="w-4 h-4"
               fill="none"
               stroke="currentColor"
               viewBox="0 0 24 24"
@@ -271,20 +325,98 @@ export default function VehicleHeader() {
                 strokeLinecap="round"
                 strokeLinejoin="round"
                 strokeWidth="2"
-                d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"
-              ></path>
+                d="M4 6h16M4 12h16M4 18h16"
+              />
+            </svg>
+            <span className="text-xs font-bold">Tools</span>
+            <svg
+              className={`w-3 h-3 transition-transform ${toolsOpen ? "rotate-180" : ""}`}
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                strokeWidth="2"
+                d="M19 9l-7 7-7-7"
+              />
             </svg>
           </button>
 
-          {/* Time Display (Right) */}
-          <div className="hidden md:flex flex-col items-start leading-none pr-1">
-            <span className="text-[8px] text-gray-400 uppercase font-bold tracking-wider mb-0.5">
-              Updated
-            </span>
-            <span className="text-xs font-mono font-bold text-gray-600 tabular-nums leading-none">
-              {lastUpdatedTime}
-            </span>
-          </div>
+          {toolsOpen && (
+            <>
+              <div
+                className="fixed inset-0 z-40"
+                onClick={() => setToolsOpen(false)}
+              />
+              <div className="absolute right-0 top-full mt-2 w-56 bg-white rounded-2xl shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-gray-100 py-2 z-50 animate-in fade-in zoom-in-95 duration-200 origin-top-right overflow-hidden">
+                <button
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onOpenTelemetry();
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-indigo-50 transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-indigo-100 flex items-center justify-center shrink-0">
+                    <svg
+                      className="w-4 h-4 text-indigo-600"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth="2"
+                        d="M9 3v2m6-2v2M9 19v2m6-2v2M5 9H3m2 6H3m18-6h-2m2 6h-2M7 19h10a2 2 0 002-2V7a2 2 0 00-2-2H7a2 2 0 00-2 2v10a2 2 0 002 2zM9 9h6v6H9V9z"
+                      />
+                    </svg>
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-gray-900">Deep Scan</p>
+                    <p className="text-[10px] text-gray-400">
+                      Full telemetry data
+                    </p>
+                  </div>
+                </button>
+
+                <div className="h-px bg-gray-50 mx-3"></div>
+
+                <button
+                  onClick={() => {
+                    setToolsOpen(false);
+                    onOpenCharging();
+                  }}
+                  className="w-full flex items-center gap-3 px-4 py-3 text-left hover:bg-green-50 transition-colors"
+                >
+                  <div className="w-8 h-8 rounded-xl bg-green-100 flex items-center justify-center shrink-0">
+                    <svg
+                      className="w-4 h-4 text-green-600"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth="2"
+                        d="M13 10V3L4 14h7v7l9-11h-7z"
+                      />
+                    </svg>
+                  </div>
+                  <div>
+                    <p className="text-sm font-bold text-gray-900">
+                      Charging History
+                    </p>
+                    <p className="text-[10px] text-gray-400">
+                      All charging sessions
+                    </p>
+                  </div>
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="h-6 w-px bg-gray-200 mx-1"></div>
@@ -305,23 +437,181 @@ export default function VehicleHeader() {
                 : ""}
             </p>
           </div>
-          <button
-            onClick={handleLogout}
-            className="group flex items-center justify-center h-10 w-10 cursor-pointer"
-            title="Logout"
-          >
-            <img
-              src={
-                vehicle.user_avatar
-                  ? vehicle.user_avatar
-                  : `https://ui-avatars.com/api/?name=${encodeURIComponent(vehicle.user_name || "VinFast User")}&background=0D8ABC&color=fff`
-              }
-              alt="User"
-              className="h-10 w-10 rounded-full border-2 border-white shadow-sm group-hover:ring-2 group-hover:ring-offset-2 group-hover:ring-red-500 transition-all"
-            />
-          </button>
+          {/* Avatar Dropdown */}
+          <div className="relative">
+            <button
+              onClick={() => setMenuOpen(!menuOpen)}
+              className="group flex items-center justify-center h-10 w-10 cursor-pointer focus:outline-none"
+              title="Menu"
+            >
+              <img
+                src={
+                  vehicle.user_avatar
+                    ? vehicle.user_avatar
+                    : localAvatar(vehicle.user_name)
+                }
+                alt="User"
+                className="h-10 w-10 rounded-full border-2 border-white shadow-sm group-hover:ring-2 group-hover:ring-offset-2 group-hover:ring-blue-500 transition-all"
+              />
+            </button>
+
+            {menuOpen && (
+              <>
+                {/* Backdrop to close */}
+                <div
+                  className="fixed inset-0 z-40"
+                  onClick={() => setMenuOpen(false)}
+                ></div>
+
+                {/* Dropdown Menu */}
+                <div className="absolute right-0 top-full mt-2 w-72 bg-white rounded-2xl shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-gray-100 py-2 z-50 animate-in fade-in zoom-in-95 duration-200 origin-top-right overflow-hidden">
+                  {/* User Section */}
+                  <div className="px-4 py-3 border-b border-gray-50 bg-gray-50/30">
+                    <p className="text-[10px] font-extrabold text-blue-600 uppercase tracking-widest mb-1">
+                      Current User
+                    </p>
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={
+                          vehicle.user_avatar || localAvatar(vehicle.user_name)
+                        }
+                        className="w-10 h-10 rounded-full border border-white shadow-sm"
+                        alt=""
+                      />
+                      <div className="min-w-0">
+                        <p className="text-sm font-black text-gray-900 truncate">
+                          {vehicle.user_name}
+                        </p>
+                        <p className="text-[10px] text-gray-400 font-bold uppercase tracking-tight">
+                          {vehicle.userVehicleType
+                            ?.replace("ROLE_", "")
+                            .replace(/_/g, " ")}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Vehicles Section */}
+                  <div className="py-2">
+                    <div className="px-4 py-1 mb-1">
+                      <p className="text-[10px] font-extrabold text-gray-400 uppercase tracking-widest">
+                        Your Vehicles
+                      </p>
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto">
+                      {(vehicle.vehicles || []).map((v) => {
+                        const isSelected = v.vinCode === vehicle.vin;
+                        const cached = vehicle.vehicleCache[v.vinCode] || {};
+                        const name =
+                          v.customizedVehicleName ||
+                          v.marketingName ||
+                          v.vehicleName ||
+                          "VinFast Vehicle";
+
+                        const img = v.vehicleImage || cached.vehicleImage;
+
+                        return (
+                          <button
+                            key={v.vinCode}
+                            onClick={() => {
+                              if (!isSelected) switchVehicle(v.vinCode);
+                              setMenuOpen(false);
+                            }}
+                            className={`w-full flex items-center gap-3 px-4 py-3 text-left transition-all hover:bg-blue-50/50 group ${isSelected ? "bg-blue-50/80" : ""}`}
+                          >
+                            <div className="relative h-12 w-16 bg-gray-50 rounded-lg overflow-hidden border border-gray-100 p-1 flex items-center justify-center shrink-0">
+                              <img
+                                src={img || "/logo.png"}
+                                className="w-full h-full object-contain drop-shadow-sm group-hover:scale-110 transition-transform"
+                                alt={name}
+                              />
+                            </div>
+                            <div className="min-w-0 flex-1">
+                              <p
+                                className={`text-sm font-extrabold truncate ${isSelected ? "text-blue-700" : "text-gray-900"}`}
+                              >
+                                {name}
+                              </p>
+                              <p className="text-[10px] font-mono font-bold text-gray-400 truncate tracking-tighter">
+                                {v.vinCode}
+                              </p>
+                            </div>
+                            {isSelected && (
+                              <div className="h-5 w-5 rounded-full bg-blue-600 flex items-center justify-center shrink-0 shadow-sm border-2 border-white">
+                                <svg
+                                  className="w-3 h-3 text-white"
+                                  fill="none"
+                                  viewBox="0 0 24 24"
+                                  stroke="currentColor"
+                                  strokeWidth="4"
+                                >
+                                  <path
+                                    strokeLinecap="round"
+                                    strokeLinejoin="round"
+                                    d="M5 13l4 4L19 7"
+                                  />
+                                </svg>
+                              </div>
+                            )}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="h-px bg-gray-50 mx-2 my-1"></div>
+
+                  <button
+                    onClick={() => {
+                      setShowAbout(true);
+                      setMenuOpen(false);
+                    }}
+                    className="w-full text-left px-4 py-2.5 text-sm font-bold text-gray-600 hover:bg-gray-50 flex items-center gap-2 transition-colors"
+                  >
+                    <svg
+                      className="w-4 h-4 text-gray-400"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth="2"
+                        d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                      />
+                    </svg>
+                    About This App
+                  </button>
+
+                  <button
+                    onClick={handleLogout}
+                    className="w-full text-left px-4 py-2.5 text-sm font-bold text-red-500 hover:bg-red-50 flex items-center gap-2 transition-colors"
+                  >
+                    <svg
+                      className="w-4 h-4 text-red-300"
+                      fill="none"
+                      stroke="currentColor"
+                      viewBox="0 0 24 24"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        strokeWidth="2"
+                        d="M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1"
+                      />
+                    </svg>
+                    Sign Out
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
         </div>
       </div>
+
+      <AboutModal isOpen={showAbout} onClose={() => setShowAbout(false)} />
     </div>
   );
 }

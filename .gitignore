@@ -25,3 +25,6 @@ docs/scripts/
 npm-debug.log*
 yarn-debug.log*
 pnpm-debug.log*
+docs/apk/
+*.chlsj
+docs/owner-manuals/

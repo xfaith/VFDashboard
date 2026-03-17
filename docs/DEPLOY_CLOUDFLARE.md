@@ -1,10 +1,18 @@
-# 🚀 Deploying to Cloudflare Pages (2026 Edition)
+# Deploying to Cloudflare Pages
 
-Based on the latest Cloudflare & Astro standards (Jan 2026), here is the optimal deployment strategy.
+**Updated:** Feb 2026
 
-## 1. Configuration (Already Applied)
+---
 
-We have configured the project for **Edge-First** execution using `adapter: cloudflare()`.
+## 1. Architecture: Hybrid Model
+
+This project uses a **Hybrid Architecture** for stability and performance:
+
+- **Static Pages**: `index.astro` and `login.astro` are prerendered as static HTML. This prevents SSR errors and ensures instant page loads.
+- **Dynamic Worker**: The Cloudflare Worker handles `/api/*` proxy routes and SSR for dynamic paths.
+- **Client Hydration**: Dashboard components use `client:only="react"` to guarantee they only run in the browser after authentication.
+
+## 2. Configuration
 
 ### `astro.config.mjs`
 
@@ -12,65 +20,80 @@ We have configured the project for **Edge-First** execution using `adapter: clou
 import cloudflare from "@astrojs/cloudflare";
 export default defineConfig({
   output: "server",
-  adapter: cloudflare(), // Auto-detects best mode (Platform Proxy enabled)
-  // ...
+  adapter: cloudflare({
+    imageService: "compile",
+  }),
 });
 ```
 
 ### `wrangler.toml`
-
-Crucial for Node.js compatibility (Buffer, process, etc.) at the Edge.
 
 ```toml
 name = "vfdashboard"
 compatibility_date = "2026-01-01"
 compatibility_flags = ["nodejs_compat"]
 pages_build_output_dir = "./dist"
+
+[[kv_namespaces]]
+binding = "VFDashboard"
+id = "<your-kv-namespace-id>"
 ```
 
-## 2. Deployment Options
+- **`nodejs_compat`**: Required for Node.js APIs (Buffer, crypto) used by the API Proxy.
+- **KV binding**: Used for crowdsourced telemetry aliases (`/api/known-aliases`).
 
-### Option A: Git Integration (Recommended)
+## 3. One-Time Setup
 
-This gives you **automatic deployments** on every push.
+### Login to Cloudflare
 
-1.  Push your code to GitHub/GitLab.
-2.  Log in to [Cloudflare Dashboard](https://dash.cloudflare.com) > **Workers & Pages**.
-3.  Click **Create Application** > **Pages** > **Connect to Git**.
-4.  Select `VFDashBoard`.
-5.  **Build Settings:**
-    - **Framework Preset:** `Astro`
-    - **Build Command:** `npm run build`
-    - **Build Output:** `dist`
-    - **Root Directory:** `/` (or leave empty)
+```bash
+npx wrangler login
+```
 
-### Option B: CLI Deployment (Fastest)
+### Create the Pages Project
 
-Deploy directly from your terminal without waiting for Git CI.
+```bash
+npx wrangler pages project create vfdashboard --production-branch main
+```
 
-1.  **Login** (One time):
-    ```bash
-    npx wrangler login
-    ```
-2.  **Build & Deploy**:
-    ```bash
-    npm run build
-    npx wrangler pages deploy dist
-    ```
+### Create KV Namespace
 
-## 3. Local Development (Platform Proxy)
+```bash
+npx wrangler kv namespace create VFDashboard
+```
 
-The new adapter supports **Platform Proxy**, meaning `npm run dev` locally will simulate the Cloudflare Worker environment (KV, Headers, etc.) accurately.
+Copy the `id` from the output and paste it into `wrangler.toml` under `[[kv_namespaces]]`.
+
+## 4. Deploy
+
+Run the built-in deploy command:
+
+```bash
+npm run deploy
+```
+
+This command:
+
+1. Cleans `dist/` and `.wrangler/` (fresh build every time).
+2. Builds the project via `astro build`.
+3. Uploads to Cloudflare Pages via `wrangler pages deploy`.
+
+> **Why clean build?** Cloudflare sometimes caches intermediate files. Deleting `dist` and `.wrangler` ensures every deployment is 100% fresh.
+
+## 5. Local Development
 
 ```bash
 npm run dev
 ```
 
----
+- Runs on `http://localhost:4321`.
+- HttpOnly cookies work with `secure: false` auto-detection on localhost.
+- KV binding is **not available** locally — `/api/known-aliases` gracefully returns empty data.
 
-## 4. Verification
+## 6. Verification
 
-After deployment, your app will be hosted at `https://vfdashboard.pages.dev`.
+After deployment:
 
-- **Performance**: Assets served globally via CDN.
-- **API**: `/api/*` requests handled by Edge Workers (Serverless) with rotating IPs.
+1. Check the project URL (e.g., `https://dashboard.vf9.club`).
+2. Login should set HttpOnly cookies and redirect to the dashboard.
+3. MQTT telemetry should connect within ~500ms of login.

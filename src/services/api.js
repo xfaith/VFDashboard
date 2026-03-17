@@ -1,21 +1,25 @@
-import {
-  REGIONS,
-  DEFAULT_REGION,
-  CORE_TELEMETRY_ALIASES,
-  FALLBACK_TELEMETRY_RESOURCES,
-} from "../config/vinfast";
-import staticAliasMap from "../config/static_alias_map.json";
-import { parseTelemetry } from "../utils/telemetryMapper";
+import { REGIONS, DEFAULT_REGION } from "../config/vinfast";
+
+const SESSION_KEY = "vf_session";
+
+// Buffer before token expiry to trigger proactive refresh (5 minutes)
+const TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
 
 class VinFastAPI {
   constructor() {
     this.region = DEFAULT_REGION;
     this.regionConfig = REGIONS[DEFAULT_REGION];
-    this.accessToken = null;
-    this.refreshToken = null;
+    // Tokens are now managed via HttpOnly cookies and not accessible here
     this.vin = null;
     this.userId = null;
-    this.aliasMappings = staticAliasMap;
+    this.rememberMe = false;
+    this.tokenExpiresAt = 0; // Tracks when access_token expires
+
+    // Dedup: only one refresh request in-flight at a time
+    this._refreshPromise = null;
+
+    // We assume logged in if metadata cookie exists, but real check is API call
+    this.isLoggedIn = false;
 
     // Load session on init
     this.restoreSession();
@@ -26,78 +30,202 @@ class VinFastAPI {
     this.regionConfig = REGIONS[region] || REGIONS[DEFAULT_REGION];
   }
 
+  // Cookie Helpers - Only for non-sensitive metadata
+  setCookie(name, value, days) {
+    if (typeof document === "undefined") return;
+    let expires = "";
+    const isHttps = window.location.protocol === "https:";
+    if (days) {
+      const date = new Date();
+      date.setTime(date.getTime() + days * 24 * 60 * 60 * 1000);
+      expires = "; expires=" + date.toUTCString();
+    }
+    document.cookie =
+      name +
+      "=" +
+      (encodeURIComponent(JSON.stringify(value)) || "") +
+      expires +
+      `; path=/; SameSite=Lax${isHttps ? "; Secure" : ""}`;
+  }
+
+  _readSessionFromStorage() {
+    if (typeof window === "undefined") return null;
+
+    try {
+      const raw = window.localStorage.getItem(SESSION_KEY);
+      if (!raw) return null;
+
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== "object") {
+        window.localStorage.removeItem(SESSION_KEY);
+        return null;
+      }
+
+      if (data.expiresAt && data.expiresAt <= Date.now()) {
+        window.localStorage.removeItem(SESSION_KEY);
+        return null;
+      }
+
+      return data;
+    } catch {
+      try {
+        window.localStorage.removeItem(SESSION_KEY);
+      } catch {
+        // ignore
+      }
+      return null;
+    }
+  }
+
+  _writeSessionToStorage(data) {
+    if (typeof window === "undefined") return;
+
+    try {
+      if (!data) {
+        window.localStorage.removeItem(SESSION_KEY);
+        return;
+      }
+      window.localStorage.setItem(SESSION_KEY, JSON.stringify(data));
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  getCookie(name) {
+    if (typeof document === "undefined") return null;
+    const nameEQ = name + "=";
+    const ca = document.cookie.split(";");
+    for (let i = 0; i < ca.length; i++) {
+      let c = ca[i];
+      while (c.charAt(0) === " ") c = c.substring(1, c.length);
+      if (c.indexOf(nameEQ) === 0) {
+        try {
+          return JSON.parse(
+            decodeURIComponent(c.substring(nameEQ.length, c.length)),
+          );
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  deleteCookie(name) {
+    if (typeof document === "undefined") return;
+    document.cookie =
+      name + "=; Path=/; Expires=Thu, 01 Jan 1970 00:00:01 GMT;";
+  }
+
   saveSession() {
-    if (typeof localStorage === "undefined") return;
-    localStorage.setItem(
-      "vf_session",
-      JSON.stringify({
-        accessToken: this.accessToken,
-        refreshToken: this.refreshToken,
+    if (typeof window === "undefined") return;
+    try {
+      const ttlMs = this.rememberMe
+        ? 30 * 24 * 60 * 60 * 1000
+        : 12 * 60 * 60 * 1000;
+
+      const data = {
         vin: this.vin,
         userId: this.userId,
         region: this.region,
+        rememberMe: this.rememberMe,
+        tokenExpiresAt: this.tokenExpiresAt || 0,
         timestamp: Date.now(),
-      }),
-    );
+        expiresAt: Date.now() + ttlMs,
+      };
+
+      // Metadata cookie matches RememberMe duration
+      this.setCookie("vf_session", data, this.rememberMe ? 30 : null);
+      this._writeSessionToStorage(data);
+    } catch (e) {
+      console.error("Failed to save session", e);
+    }
   }
 
   restoreSession() {
-    if (typeof localStorage === "undefined") return;
-    const raw = localStorage.getItem("vf_session");
-    if (raw) {
-      try {
-        const data = JSON.parse(raw);
-        this.accessToken = data.accessToken;
-        this.refreshToken = data.refreshToken;
+    if (typeof window === "undefined") return;
+    try {
+      const data =
+        this.getCookie(SESSION_KEY) || this._readSessionFromStorage();
+      if (data) {
         this.vin = data.vin;
         this.userId = data.userId;
+        this.rememberMe = !!data.rememberMe;
+        this.tokenExpiresAt = data.tokenExpiresAt || 0;
+        if (data.expiresAt && data.expiresAt <= Date.now()) {
+          this.clearSession();
+          return;
+        }
         if (data.region) this.setRegion(data.region);
-      } catch (e) {
-        console.error("Failed to restore session", e);
+
+        this.isLoggedIn = true; // Optimistic
+
+        // Smart Refresh: only call Auth0 if token is close to expiry or unknown
+        const now = Date.now();
+        const needsRefresh =
+          !this.tokenExpiresAt ||
+          this.tokenExpiresAt <= now + TOKEN_REFRESH_BUFFER_MS;
+
+        if (needsRefresh) {
+          this.refreshAccessToken().catch((e) =>
+            console.warn("Background refresh failed", e),
+          );
+        }
+      } else {
+        this.isLoggedIn = false;
       }
+    } catch (e) {
+      console.error("Failed to restore session", e);
     }
   }
 
   clearSession() {
-    if (typeof localStorage === "undefined") return;
-    localStorage.removeItem("vf_session");
-    this.accessToken = null;
-    this.refreshToken = null;
+    if (typeof window === "undefined") return;
+    this.deleteCookie("vf_session");
+    this._writeSessionToStorage(null);
+    // Also trigger backend to clear HttpOnly cookies if needed?
+    // Usually browser clears session cookies on close, but for explicit logout we might need an endpoint.
+    // For now, client side just forgets metadata.
+
     this.vin = null;
     this.userId = null;
+    this.rememberMe = false;
+    this.tokenExpiresAt = 0;
+    this.isLoggedIn = false;
   }
 
-  _getHeaders() {
-    if (!this.accessToken) {
-      throw new Error("No access token available");
-    }
+  _getHeaders(vinOverride = undefined) {
     // Mobile App Headers (simplified for browser CORS if needed, but keeping standard for now)
     const headers = {
       "Content-Type": "application/json",
       Accept: "application/json",
-      Authorization: `Bearer ${this.accessToken}`,
+      // Authorization is now injected by Proxy
       "x-service-name": "CAPP",
       "x-app-version": "1.10.3",
-      "x-device-platform": "VFDashBoard",
-      "x-device-family": "Community",
-      "x-device-os-version": "1.0",
-      "x-device-locale": "en-US",
+      "x-device-platform": "android",
+      "x-device-family": "VFDashboard",
+      "x-device-os-version": "Community",
+      "x-device-locale": "vi-VN",
       "x-timezone": "Asia/Ho_Chi_Minh",
       "x-device-identifier": "vfdashboard-community-edition",
     };
-    if (this.vin) headers["x-vin-code"] = this.vin;
+    const requestVin = vinOverride ?? this.vin;
+    if (requestVin) headers["x-vin-code"] = requestVin;
     if (this.userId) headers["x-player-identifier"] = this.userId;
     return headers;
   }
 
-  async authenticate(email, password, region = "vn") {
+  async authenticate(email, password, region = "vn", rememberMe = false) {
     this.setRegion(region);
+    this.rememberMe = rememberMe;
+
     // Use local proxy
     const url = `/api/login`;
     const payload = {
       email,
       password,
       region: this.region,
+      rememberMe: this.rememberMe,
     };
 
     try {
@@ -107,24 +235,55 @@ class VinFastAPI {
         body: JSON.stringify(payload),
       });
 
-      if (!response.ok) {
-        throw new Error(
-          `Authentication failed: ${response.status} ${response.statusText}`,
-        );
+      const result = await response.json();
+
+      // Log auth routing info
+      if (result._authLog) {
+        const log = result._authLog;
+        if (log.length > 1 || response.status === 429) {
+          const icon = response.status === 429 ? "🔴" : log.length > 1 ? "🟡" : "✓";
+          console.group(`${icon} Auth0 login — ${log.length} attempt(s), final: ${response.status}`);
+          log.forEach((entry) => {
+            const color = entry.status === 429 ? "color:#ef4444" : entry.status < 400 ? "color:#4ade80" : "color:#f59e0b";
+            const prefix = entry.status !== 429 && entry.status < 400 ? "✓" : "✗";
+            console.log(`%c  ${prefix} ${entry.via}%c → ${entry.status} (${entry.ms || 0}ms)`, color + ";font-weight:bold", "color:#9ca3af");
+          });
+          console.groupEnd();
+        } else if (log.length === 1) {
+          console.log(`%c✓ Auth0 login%c → direct (${log[0]?.ms || 0}ms)`, "color:#4ade80;font-weight:bold", "color:#9ca3af");
+        }
       }
 
-      const data = await response.json();
-      this.accessToken = data.access_token;
-      this.refreshToken = data.refresh_token;
+      if (!response.ok) {
+        let errorMessage = "An unexpected error occurred. Please try again.";
+        if (result && result.message) {
+          errorMessage = result.message;
+        }
 
+        if (response.status === 401) {
+          errorMessage =
+            "Incorrect email or password. Please check your credentials.";
+        } else if (response.status === 403) {
+          errorMessage =
+            "Access denied. Your account may be locked or restricted.";
+        } else if (response.status === 429) {
+          errorMessage = "Too many attempts. Please try again later.";
+        } else if (response.status >= 500) {
+          errorMessage = "VinFast server error. Please try again later.";
+        }
+
+        throw new Error(errorMessage);
+      }
+
+      // Store token expiry from server for smart refresh
+      if (result.tokenExpiresAt) {
+        this.tokenExpiresAt = result.tokenExpiresAt;
+      }
+
+      this.isLoggedIn = true;
       this.saveSession();
 
-      // Immediately fetch user profile to get User ID if possible,
-      // but usually getVehicles is better for that.
-      return {
-        access_token: this.accessToken,
-        refresh_token: this.refreshToken,
-      };
+      return { success: true };
     } catch (error) {
       console.error("Auth Error:", error);
       throw error;
@@ -132,14 +291,45 @@ class VinFastAPI {
   }
 
   async refreshAccessToken() {
-    if (!this.refreshToken) return false;
+    // Dedup: if a refresh is already in-flight, reuse the same promise
+    if (this._refreshPromise) {
+      return this._refreshPromise;
+    }
 
-    // TODO: Implement Refresh Proxy if needed.
-    // For now, logging out is safer than complex refresh logic without a dedicated endpoint which we haven't built yet.
-    // Ideally we add /api/refresh.
-    console.warn("Token Refresh not fully implemented via Proxy. Logging out.");
-    this.clearSession();
-    return false;
+    this._refreshPromise = this._doRefresh();
+    try {
+      return await this._refreshPromise;
+    } finally {
+      this._refreshPromise = null;
+    }
+  }
+
+  async _doRefresh() {
+    try {
+      const response = await fetch("/api/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          region: this.region,
+          rememberMe: this.rememberMe,
+        }),
+      });
+
+      if (response.ok) {
+        const result = await response.json();
+        // Update token expiry from server response
+        if (result.tokenExpiresAt) {
+          this.tokenExpiresAt = result.tokenExpiresAt;
+        }
+        this.saveSession();
+        return true;
+      } else {
+        return false;
+      }
+    } catch (e) {
+      console.error("Refresh token error:", e);
+      return false;
+    }
   }
 
   async _fetchWithRetry(url, options = {}) {
@@ -148,20 +338,64 @@ class VinFastAPI {
 
     let response = await fetch(url, options);
 
+    // Log proxy routing info from server headers
+    this._logProxyRoute(url, response);
+
     if (response.status === 401) {
       console.warn("Received 401. Trying to refresh token...");
       const refreshed = await this.refreshAccessToken();
       if (refreshed) {
-        // Update header with new token
-        options.headers.Authorization = `Bearer ${this.accessToken}`;
         response = await fetch(url, options);
+        this._logProxyRoute(url, response);
       } else {
-        // Refresh failed, likely session expired
+        this.clearSession();
         window.location.href = "/login";
         throw new Error("Session expired");
       }
     }
+
+    // Note: 429 failover is handled server-side in the proxy ([...path].js)
+    // via BACKUP_PROXY_URL env var. No client-side fallback needed since
+    // access_token is in HttpOnly cookies (not accessible to client JS).
+
     return response;
+  }
+
+  _logProxyRoute(url, response) {
+    try {
+      const route = response.headers.get("x-proxy-route");
+      const logRaw = response.headers.get("x-proxy-log");
+      if (!route && !logRaw) return;
+
+      const shortUrl = url.replace(/\?.*$/, "").replace("/api/proxy/", "");
+      const status = response.status;
+
+      if (logRaw) {
+        const log = JSON.parse(logRaw);
+        if (log.length <= 1 && status < 400) {
+          // Direct success — minimal log
+          console.log(`%c✓ ${shortUrl}%c → direct (${log[0]?.ms || 0}ms)`, "color:#4ade80;font-weight:bold", "color:#9ca3af");
+        } else {
+          // Failover happened — detailed log
+          const icon = status === 429 ? "🔴" : "🟡";
+          console.group(`${icon} ${shortUrl} — ${log.length} attempt(s), final: ${status}`);
+          log.forEach((entry, i) => {
+            const statusColor = entry.status === 429 ? "color:#ef4444" : entry.status < 400 ? "color:#4ade80" : "color:#f59e0b";
+            const prefix = i === log.length - 1 && entry.status !== 429 ? "✓" : "✗";
+            console.log(
+              `%c  ${prefix} ${entry.via}%c → ${entry.status} (${entry.ms || 0}ms)`,
+              statusColor + ";font-weight:bold",
+              "color:#9ca3af"
+            );
+          });
+          console.groupEnd();
+        }
+      } else if (route) {
+        console.log(`[Proxy] ${shortUrl} via ${route} → ${status}`);
+      }
+    } catch {
+      // Ignore logging errors
+    }
   }
 
   async getVehicles() {
@@ -185,17 +419,9 @@ class VinFastAPI {
   }
 
   async getUserProfile() {
-    // User Info is on Auth0, not API Base.
-    // We need a separate proxy logic OR just hit it directly if it allows CORS (Auth0 /userinfo usually supports CORS).
-    // Let's try direct first for standard OIDC, if fails we proxy.
-    // Update: userinfo almost always CORS enabled if properly configured.
-    // If we MUST proxy, we need a special case in our generic proxy or a new route.
-    // Let's stick to direct for now, and fallback later if needed.
-
-    const url = `https://${this.regionConfig.auth0_domain}/userinfo`;
-    const response = await this._fetchWithRetry(url, {
-      headers: { Authorization: `Bearer ${this.accessToken}` }, // Override standard headers
-    });
+    // Use new proxy endpoint that supports cookie auth
+    const url = `/api/user?region=${this.region}`;
+    const response = await this._fetchWithRetry(url);
 
     if (!response.ok) {
       throw new Error(`Failed to fetch user profile: ${response.status}`);
@@ -204,14 +430,123 @@ class VinFastAPI {
     return await response.json();
   }
 
+  // --- Full Telemetry Methods ---
+
+  async getAliases(vin, version = "1.0") {
+    if (vin) this.vin = vin;
+    if (!this.vin) throw new Error("VIN is required");
+
+    const proxyPath = `modelmgmt/api/v2/vehicle-model/mobile-app/vehicle/get-alias`;
+    const url = `/api/proxy/${proxyPath}?region=${this.region}&version=${version}`;
+
+    const response = await this._fetchWithRetry(url);
+    if (!response.ok) throw new Error("Failed to fetch aliases");
+
+    const json = await response.json();
+    let resources = [];
+
+    // Robust parsing logic
+    if (json.data && json.data.resources) {
+      resources = json.data.resources;
+    } else if (json.data && json.data.data && json.data.data.resources) {
+      resources = json.data.data.resources;
+    } else if (Array.isArray(json.data)) {
+      resources = json.data;
+    } else if (Array.isArray(json.resources)) {
+      resources = json.resources;
+    } else if (Array.isArray(json)) {
+      resources = json;
+    }
+
+    if (resources.length === 0) {
+      console.warn("getAliases: No resources found in response:", json);
+      // Handle business-logic 401 (sometimes in body with 200 OK)
+      if (json.code === 401000 || json.message?.includes("expired")) {
+        this.clearSession();
+        window.location.href = "/login";
+        throw new Error("Session expired (API Code 401000)");
+      }
+    }
+
+    return resources;
+  }
+
+  /**
+   * Register core resources with VinFast T-Box to trigger data push.
+   * Single call with ~40 core aliases — essential for fast MQTT data delivery.
+   */
+  async registerResources(vin, requestObjects) {
+    if (!vin || !requestObjects || requestObjects.length === 0) return;
+    const proxyPath = `ccaraccessmgmt/api/v1/telemetry/${vin}/list_resource`;
+    const url = `/api/proxy/${proxyPath}?region=${this.region}`;
+    try {
+      const response = await this._fetchWithRetry(url, {
+        method: "POST",
+        body: JSON.stringify(requestObjects),
+      });
+
+      if (!response.ok) {
+        const body = await response.text();
+        console.warn("registerResources failed:", response.status, body || "no body");
+        return;
+      }
+
+      console.log(`[Register] Core resources registered for ${vin} (${requestObjects.length} aliases)`);
+    } catch (e) {
+      console.warn("registerResources failed:", e);
+    }
+  }
+
+  // --- Charging Station API ---
+
+  async searchChargingStations(latitude, longitude, excludeFavorite = false) {
+    const proxyPath = `ccarcharging/api/v1/stations/search`;
+    const url = `/api/proxy/${proxyPath}?region=${this.region}`;
+
+    const response = await this._fetchWithRetry(url, {
+      method: "POST",
+      body: JSON.stringify({ latitude, longitude, excludeFavorite }),
+    });
+
+    if (!response.ok) throw new Error("Failed to search charging stations");
+    const json = await response.json();
+    return json.data || json;
+  }
+
+  // --- Charging History API ---
+  // Endpoint: POST /ccarcharging/api/v1/charging-sessions/search?page=N&size=N
+  // Body: {"orderStatus":[3,5,7]} (3=completed, 5=failed, 7=cancelled)
+
+  async getChargingHistory(page = 0, size = 20, vinOverride = null) {
+    const requestVin = vinOverride ?? this.vin;
+    if (!requestVin) throw new Error("VIN is required");
+    const proxyPath = `ccarcharging/api/v1/charging-sessions/search`;
+    const url = `/api/proxy/${proxyPath}?region=${this.region}&page=${page}&size=${size}`;
+
+    const response = await this._fetchWithRetry(url, {
+      method: "POST",
+      headers: this._getHeaders(requestVin),
+      body: JSON.stringify({ orderStatus: [3, 5, 7] }),
+    });
+    if (!response.ok) throw new Error("Failed to fetch charging history");
+    const json = await response.json();
+
+    // Return full JSON: { code, message, data: [...sessions], metadata: { totalRecords } }
+    return json;
+  }
+
   // --- External Integrations (Weather/Map) ---
 
   async fetchLocationName(lat, lon) {
-    if (!lat || !lon) return null;
+    if (lat === null || lat === undefined || lon === null || lon === undefined) return null;
     try {
       const url = `https://nominatim.openstreetmap.org/reverse?format=json&lat=${lat}&lon=${lon}`;
       // Nominatim requires a User-Agent, browsers send one automatically but let's be polite if possible
-      const res = await fetch(url);
+      const res = await fetch(url, {
+        headers: {
+          "User-Agent": "VFDashboard/2.0",
+        },
+      });
       if (res.ok) {
         const data = await res.json();
         const a = data.address || {};
@@ -248,7 +583,7 @@ class VinFastAPI {
   }
 
   async fetchWeather(lat, lon) {
-    if (!lat || !lon) return null;
+    if (lat === null || lat === undefined || lon === null || lon === undefined) return null;
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${lat}&longitude=${lon}&current_weather=true`;
       const res = await fetch(url);
@@ -262,86 +597,36 @@ class VinFastAPI {
     return null;
   }
 
-  async getTelemetry(vin) {
-    if (vin) {
-      this.vin = vin;
-      this.saveSession();
+  // --- KV Known-Good Aliases ---
+
+  async getKnownAliases(model, year) {
+    try {
+      const params = new URLSearchParams({ model });
+      if (year) params.set("year", String(year));
+      const response = await fetch(`/api/known-aliases?${params}`);
+      if (!response.ok) return { aliases: [], source: "error" };
+      return await response.json();
+    } catch (e) {
+      console.warn("getKnownAliases failed:", e);
+      return { aliases: [], source: "error" };
     }
-    if (!this.vin) throw new Error("VIN is required");
-
-    const requestObjects = [];
-    const pathToAlias = {};
-
-    // Build Request List
-    CORE_TELEMETRY_ALIASES.forEach((alias) => {
-      if (this.aliasMappings[alias]) {
-        const m = this.aliasMappings[alias];
-        requestObjects.push({
-          objectId: m.objectId,
-          instanceId: m.instanceId,
-          resourceId: m.resourceId,
-        });
-        const path = `/${m.objectId}/${m.instanceId}/${m.resourceId}`;
-        pathToAlias[path] = alias;
-      }
-    });
-
-    FALLBACK_TELEMETRY_RESOURCES.forEach((path) => {
-      const parts = path.split("/").filter((p) => p);
-      if (parts.length === 3) {
-        // Deduplicate
-        const exists = requestObjects.find(
-          (r) =>
-            r.objectId == parts[0] &&
-            r.instanceId == parts[1] &&
-            r.resourceId == parts[2],
-        );
-        if (!exists) {
-          requestObjects.push({
-            objectId: parts[0],
-            instanceId: parts[1],
-            resourceId: parts[2],
-          });
-        }
-      }
-    });
-
-    const proxyPath = `ccaraccessmgmt/api/v1/telemetry/app/ping`;
-    const url = `/api/proxy/${proxyPath}?region=${this.region}`;
-
-    const response = await this._fetchWithRetry(url, {
-      method: "POST",
-      body: JSON.stringify(requestObjects),
-    });
-
-    if (!response.ok)
-      throw new Error(`Telemetry fetch failed: ${response.status}`);
-
-    const json = await response.json();
-    const parsed = parseTelemetry(json.data, pathToAlias);
-
-    // Enrich with Location/Weather if coordinates exist
-    if (parsed.latitude && parsed.longitude) {
-      // Fire and forget / parallel promise to not block UI?
-      // For simplicity, let's await them or return them as raw promises if store handles it.
-      // Let's await for a coherent state update.
-      const [geo, weather] = await Promise.all([
-        this.fetchLocationName(parsed.latitude, parsed.longitude),
-        this.fetchWeather(parsed.latitude, parsed.longitude),
-      ]);
-
-      if (geo) {
-        parsed.location_address = geo.location_address;
-        parsed.weather_address = geo.weather_address;
-      }
-      if (weather) {
-        parsed.outside_temp = weather.temperature; // Override/Fallback
-        parsed.weather_code = weather.weathercode;
-      }
-    }
-
-    return parsed;
   }
+
+  async reportKnownAliases(model, year, aliases, discoveredBy) {
+    try {
+      const response = await fetch("/api/known-aliases", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model, year, aliases, discoveredBy }),
+      });
+      if (!response.ok) return { success: false };
+      return await response.json();
+    } catch (e) {
+      console.warn("reportKnownAliases failed:", e);
+      return { success: false };
+    }
+  }
+
 }
 
 export const api = new VinFastAPI();
